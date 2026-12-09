@@ -1,0 +1,229 @@
+import { useEffect, useRef, useState } from "react";
+import type { AppConfig, VideoMode } from "../lib/ipc";
+
+const JIGGLER_INTERVALS = [30, 60, 120, 300] as const;
+
+interface SettingsPanelProps {
+  config: AppConfig;
+  password: string;
+  connected: boolean;
+  connecting: boolean;
+  saving: boolean;
+  autoFocusPassword?: boolean;
+  onChangeConfig: (patch: Partial<AppConfig>) => void;
+  onChangePassword: (value: string) => void;
+  onConnectToggle: () => void;
+  onSaveConfig: () => void;
+  onManualPaste: (text: string) => Promise<void>;
+}
+
+export function SettingsPanel({
+  config,
+  password,
+  connected,
+  connecting,
+  saving,
+  autoFocusPassword = false,
+  onChangeConfig,
+  onChangePassword,
+  onConnectToggle,
+  onSaveConfig,
+  onManualPaste,
+}: SettingsPanelProps) {
+  const [manualText, setManualText] = useState("");
+  const [pasting, setPasting] = useState(false);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (autoFocusPassword && !connected && !connecting) {
+      passwordInputRef.current?.focus();
+    }
+  }, [autoFocusPassword, connected, connecting]);
+
+  const handleSubmitConnect = (e: React.FormEvent) => {
+    e.preventDefault();
+    onConnectToggle();
+  };
+
+  const handleManualPasteClick = async () => {
+    if (!manualText) return;
+    setPasting(true);
+    try {
+      await onManualPaste(manualText);
+      setManualText("");
+    } finally {
+      setPasting(false);
+    }
+  };
+
+  return (
+    <aside className="settings-panel">
+      <div className="settings-header">
+        <h2>Settings</h2>
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={onSaveConfig}
+          disabled={saving}
+        >
+          {saving ? "Saving..." : "Save"}
+        </button>
+      </div>
+
+      <form className="settings-section" onSubmit={handleSubmitConnect}>
+        <h3>Connection</h3>
+
+        <label className="field">
+          <span>Host / URL</span>
+          <input
+            type="text"
+            placeholder="https://pikvm.local"
+            value={config.host}
+            onChange={(e) => onChangeConfig({ host: e.target.value })}
+            disabled={connected || connecting}
+          />
+        </label>
+
+        <label className="field">
+          <span>Username</span>
+          <input
+            type="text"
+            value={config.username}
+            onChange={(e) => onChangeConfig({ username: e.target.value })}
+            disabled={connected || connecting}
+          />
+        </label>
+
+        <label className="field">
+          <span>Password (session only)</span>
+          <input
+            ref={passwordInputRef}
+            type="password"
+            placeholder="Not saved to config.toml"
+            value={password}
+            onChange={(e) => onChangePassword(e.target.value)}
+            disabled={connected || connecting}
+          />
+        </label>
+
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={config.accept_invalid_certs}
+            onChange={(e) => onChangeConfig({ accept_invalid_certs: e.target.checked })}
+            disabled={connected || connecting}
+          />
+          <span>Accept self-signed TLS certs</span>
+        </label>
+
+        <button
+          type="submit"
+          className={`btn btn-full ${connected ? "btn-danger" : "btn-primary"}`}
+          disabled={connecting}
+        >
+          {connected ? "Disconnect" : connecting ? "Connecting..." : "Connect"}
+        </button>
+      </form>
+
+      <section className="settings-section">
+        <h3>Video &amp; Input</h3>
+
+        <label className="field">
+          <span>Video Mode</span>
+          <select
+            value={config.video_mode}
+            onChange={(e) => onChangeConfig({ video_mode: e.target.value as VideoMode })}
+          >
+            <option value="mjpeg">MJPEG (All PiKVM models)</option>
+            <option value="webrtc">WebRTC H.264 (PiKVM V3+)</option>
+          </select>
+        </label>
+
+        <div className="field-row">
+          <label className="field">
+            <span>Host Keymap</span>
+            <select
+              value={config.host_keymap}
+              onChange={(e) => onChangeConfig({ host_keymap: e.target.value })}
+            >
+              <option value="us">US</option>
+              <option value="jis">JIS</option>
+            </select>
+          </label>
+
+          <label className="field">
+            <span>Target Keymap</span>
+            <select
+              value={config.target_keymap}
+              onChange={(e) => onChangeConfig({ target_keymap: e.target.value })}
+            >
+              <option value="us">US</option>
+              <option value="jis">JIS</option>
+            </select>
+          </label>
+        </div>
+
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={config.auto_capture_on_connect}
+            onChange={(e) =>
+              onChangeConfig({ auto_capture_on_connect: e.target.checked })
+            }
+          />
+          <span>Auto-capture input on connect</span>
+        </label>
+      </section>
+
+      <section className="settings-section">
+        <h3>Mouse Jiggler</h3>
+
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={config.jiggler_enabled}
+            onChange={(e) => onChangeConfig({ jiggler_enabled: e.target.checked })}
+          />
+          <span>Keep target awake when idle</span>
+        </label>
+
+        <label className="field">
+          <span>Interval</span>
+          <select
+            value={config.jiggler_interval_secs}
+            onChange={(e) =>
+              onChangeConfig({ jiggler_interval_secs: Number(e.target.value) })
+            }
+            disabled={!config.jiggler_enabled}
+          >
+            {JIGGLER_INTERVALS.map((sec) => (
+              <option key={sec} value={sec}>
+                {sec}s
+              </option>
+            ))}
+          </select>
+        </label>
+      </section>
+
+      <section className="settings-section">
+        <h3>Manual Paste</h3>
+        <textarea
+          className="paste-textarea"
+          rows={3}
+          placeholder="Type or paste ASCII text to auto-type..."
+          value={manualText}
+          onChange={(e) => setManualText(e.target.value)}
+          disabled={!connected || pasting}
+        />
+        <button
+          type="button"
+          className="btn btn-full"
+          onClick={handleManualPasteClick}
+          disabled={!connected || !manualText || pasting}
+        >
+          {pasting ? "Typing..." : "Type Text to Target"}
+        </button>
+      </section>
+    </aside>
+  );
+}

@@ -1,0 +1,46 @@
+# ==============================================================================
+# pikvm-client-rs .gitignore
+# ==============================================================================
+
+# --- Secrets & Credentials ---
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+id_rsa*
+
+# --- Rust / Tauri ---
+/target/
+/target-win/
+/src-tauri/target/
+/src-tauri/target-win/
+/src-tauri/gen/
+**/*.rs.bk
+/*.exe
+
+# --- Frontend (Vite / pnpm / Node) ---
+/dist/
+/dist-ssr/
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# --- Logs & Crash Dumps ---
+*.log
+core
+core.*
+
+# --- Internal / Unpublished Docs ---
+docs-internal/
+
+# --- IDE & OS Temporary Files ---
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.vscode/
+.idea/

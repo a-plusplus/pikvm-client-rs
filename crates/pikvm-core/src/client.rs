@@ -1,4 +1,4 @@
-use crate::protocol::hid::HidEvent;
+use crate::protocol::hid::{parse_jiggler_state_from_ws, HidEvent, JigglerState};
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
@@ -15,6 +15,9 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 use url::Url;
+
+/// Re-exported HTTP client type configured with `rustls`.
+pub type HttpClient = reqwest::Client;
 
 /// Normalized PiKVM base endpoint capable of deriving HTTP and WebSocket URLs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +64,16 @@ impl PiKvmEndpoint {
 
     pub fn janus_ws_url(&self) -> Result<Url> {
         self.ws_url("/janus/ws")
+    }
+
+    pub fn hid_set_params_url(&self, jiggler: bool) -> Result<Url> {
+        let mut url = self
+            .base
+            .join("/api/hid/set_params")
+            .context("Failed to build HID set_params URL")?;
+        url.query_pairs_mut()
+            .append_pair("jiggler", if jiggler { "true" } else { "false" });
+        Ok(url)
     }
 
     fn ws_url(&self, path: &str) -> Result<Url> {
@@ -132,6 +145,30 @@ pub async fn authenticate(
     Ok(token)
 }
 
+/// Toggle PiKVM's built-in mouse jiggler via `POST /api/hid/set_params?jiggler=true|false`.
+pub async fn set_jiggler(
+    http: &reqwest::Client,
+    endpoint: &PiKvmEndpoint,
+    auth_token: &str,
+    active: bool,
+) -> Result<()> {
+    let url = endpoint.hid_set_params_url(active)?;
+    let resp = http
+        .post(url)
+        .header(reqwest::header::COOKIE, format!("auth_token={auth_token}"))
+        .send()
+        .await
+        .context("Failed to call PiKVM /api/hid/set_params")?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!(
+            "PiKVM /api/hid/set_params failed with HTTP status {status}"
+        ));
+    }
+    Ok(())
+}
+
 /// Extract `auth_token` value from a `Set-Cookie` header string.
 pub fn extract_auth_token(set_cookie: &str) -> Option<String> {
     let first_pair = set_cookie.split(';').next()?.trim();
@@ -143,6 +180,20 @@ pub fn extract_auth_token(set_cookie: &str) -> Option<String> {
     }
 }
 
+/// Cheaply cloneable sender handle for dispatching HID events without locking session state.
+#[derive(Clone)]
+pub struct HidSender {
+    tx: mpsc::UnboundedSender<HidEvent>,
+}
+
+impl HidSender {
+    pub fn send(&self, event: HidEvent) -> Result<()> {
+        self.tx
+            .send(event)
+            .map_err(|_| anyhow!("HID WebSocket session is closed"))
+    }
+}
+
 /// Active non-blocking WebSocket HID session (`/api/ws`).
 pub struct HidSession {
     tx: mpsc::UnboundedSender<HidEvent>,
@@ -151,11 +202,16 @@ pub struct HidSession {
 
 impl HidSession {
     /// Connect to PiKVM `/api/ws` and spawn a background sender/reader task.
-    pub async fn connect(
+    /// Incoming `hid` events containing jiggler state are forwarded to `on_jiggler_state`.
+    pub async fn connect<F>(
         endpoint: &PiKvmEndpoint,
         auth_token: &str,
         accept_invalid_certs: bool,
-    ) -> Result<Self> {
+        mut on_jiggler_state: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(JigglerState) + Send + 'static,
+    {
         let ws_url = endpoint.hid_ws_url()?;
         let mut request = ws_url
             .as_str()
@@ -166,8 +222,10 @@ impl HidSession {
         request.headers_mut().insert("Cookie", cookie_val);
 
         let connector = build_ws_connector(accept_invalid_certs)?;
+        // Enable TCP_NODELAY (disable_nagle = true) so small keydown/keyup frames
+        // are transmitted immediately without Nagle + Delayed ACK stalls.
         let (ws_stream, _) =
-            connect_async_tls_with_config(request, None, false, Some(connector))
+            connect_async_tls_with_config(request, None, true, Some(connector))
                 .await
                 .context("Failed to connect to PiKVM HID WebSocket (/api/ws)")?;
 
@@ -179,15 +237,43 @@ impl HidSession {
                 tokio::select! {
                     maybe_ev = rx.recv() => {
                         match maybe_ev {
-                            Some(ev) => {
-                                match ev.to_json_string() {
-                                    Ok(text) => {
-                                        if let Err(e) = write.send(Message::Text(text.into())).await {
-                                            tracing::warn!("HID WebSocket send error: {e}");
-                                            break;
+                            Some(first_ev) => {
+                                let mut queued = 0usize;
+                                let mut failed = false;
+                                if let Ok(text) = first_ev.to_json_string() {
+                                    if let Err(e) = write.feed(Message::Text(text.into())).await {
+                                        tracing::warn!("HID WebSocket feed error: {e}");
+                                        failed = true;
+                                    } else {
+                                        queued += 1;
+                                    }
+                                }
+                                // Coalesce any immediately pending events into one flush
+                                if !failed {
+                                    while queued < 16 {
+                                        match rx.try_recv() {
+                                            Ok(next_ev) => {
+                                                if let Ok(text) = next_ev.to_json_string() {
+                                                    if let Err(e) = write.feed(Message::Text(text.into())).await {
+                                                        tracing::warn!("HID WebSocket feed error: {e}");
+                                                        failed = true;
+                                                        break;
+                                                    }
+                                                    queued += 1;
+                                                }
+                                            }
+                                            Err(_) => break,
                                         }
                                     }
-                                    Err(e) => tracing::warn!("Failed to serialize HID event: {e}"),
+                                }
+                                if failed {
+                                    break;
+                                }
+                                if queued > 0 {
+                                    if let Err(e) = write.flush().await {
+                                        tracing::warn!("HID WebSocket flush error: {e}");
+                                        break;
+                                    }
                                 }
                             }
                             None => {
@@ -198,6 +284,11 @@ impl HidSession {
                     }
                     maybe_msg = read.next() => {
                         match maybe_msg {
+                            Some(Ok(Message::Text(text))) => {
+                                if let Some(jiggler) = parse_jiggler_state_from_ws(&text) {
+                                    on_jiggler_state(jiggler);
+                                }
+                            }
                             Some(Ok(Message::Ping(payload))) => {
                                 if let Err(e) = write.send(Message::Pong(payload)).await {
                                     tracing::warn!("HID WebSocket pong error: {e}");
@@ -220,6 +311,12 @@ impl HidSession {
         });
 
         Ok(Self { tx, task })
+    }
+
+    pub fn sender(&self) -> HidSender {
+        HidSender {
+            tx: self.tx.clone(),
+        }
     }
 
     pub fn send(&self, event: HidEvent) -> Result<()> {
@@ -274,6 +371,7 @@ impl MjpegProxy {
                         let Ok((socket, _)) = accept_res else {
                             break;
                         };
+                        let _ = socket.set_nodelay(true);
                         let http_clone = http.clone();
                         let upstream = mjpeg_upstream_url.clone();
                         let cookie = auth_token.clone();
@@ -495,7 +593,7 @@ impl JanusSession {
 
         let connector = build_ws_connector(accept_invalid_certs)?;
         let (ws_stream, _) =
-            connect_async_tls_with_config(request, None, false, Some(connector))
+            connect_async_tls_with_config(request, None, true, Some(connector))
                 .await
                 .context("Failed to connect to PiKVM Janus WebSocket (/janus/ws)")?;
 
@@ -657,6 +755,14 @@ mod tests {
         let ep_http = PiKvmEndpoint::parse("http://pikvm.local:8080/").unwrap();
         assert_eq!(ep_http.hid_ws_url().unwrap().as_str(), "ws://pikvm.local:8080/api/ws");
         assert_eq!(ep_http.janus_ws_url().unwrap().as_str(), "ws://pikvm.local:8080/janus/ws");
+        assert_eq!(
+            ep_http.hid_set_params_url(true).unwrap().as_str(),
+            "http://pikvm.local:8080/api/hid/set_params?jiggler=true"
+        );
+        assert_eq!(
+            ep_http.hid_set_params_url(false).unwrap().as_str(),
+            "http://pikvm.local:8080/api/hid/set_params?jiggler=false"
+        );
 
         assert!(PiKvmEndpoint::parse("   ").is_err());
     }

@@ -28,6 +28,21 @@ export const BUILTIN_SHORTCUTS: ResolvedShortcut[] = [
     label: "PrintScreen",
     codes: ["PrintScreen"],
   },
+  {
+    id: "builtin-ime-off-nonconvert",
+    label: "IME OFF (無変換 / NonConvert)",
+    codes: ["NonConvert"],
+  },
+  {
+    id: "builtin-ime-off",
+    label: "IME OFF (英数 / Lang2)",
+    codes: ["Lang2"],
+  },
+  {
+    id: "builtin-ime-toggle",
+    label: "IME Toggle (半角/全角)",
+    codes: ["Backquote"],
+  },
 ];
 
 const MODIFIER_MAP: Record<string, string> = {
@@ -98,6 +113,17 @@ const KEY_MAP: Record<string, string> = {
   scrolllock: "ScrollLock",
   pause: "Pause",
   capslock: "CapsLock",
+  backquote: "Backquote",
+  zenkaku: "Backquote",
+  hankaku: "Backquote",
+  lang1: "Lang1",
+  kana: "Lang1",
+  lang2: "Lang2",
+  eisu: "Lang2",
+  nonconvert: "NonConvert",
+  muhenkan: "NonConvert",
+  convert: "Convert",
+  henkan: "Convert",
 };
 
 function parseModifierName(name: string): string | null {

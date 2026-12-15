@@ -95,6 +95,39 @@ pub fn normalize_abs_coord(norm: f64) -> i16 {
     scaled.clamp(i16::MIN as f64, i16::MAX as f64) as i16
 }
 
+/// PiKVM built-in mouse jiggler state reported via `/api/ws` (`hid` event).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JigglerState {
+    /// Whether the jiggler feature is enabled in PiKVM's configuration.
+    pub enabled: bool,
+    /// Whether the jiggler is currently active.
+    pub active: bool,
+    /// Configured jiggler interval in seconds on PiKVM, if reported.
+    pub interval: Option<u64>,
+}
+
+/// Extract `JigglerState` from a PiKVM `/api/ws` JSON text frame when `event_type`
+/// is `"hid"` (or `"hid_state"`) and contains a `jiggler` object.
+pub fn parse_jiggler_state_from_ws(raw: &str) -> Option<JigglerState> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let event_type = val.get("event_type")?.as_str()?;
+    if event_type != "hid" && event_type != "hid_state" {
+        return None;
+    }
+    let jiggler = val.get("event")?.get("jiggler")?;
+    let enabled = jiggler.get("enabled")?.as_bool()?;
+    let active = jiggler
+        .get("active")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let interval = jiggler.get("interval").and_then(|v| v.as_u64());
+    Some(JigglerState {
+        enabled,
+        active,
+        interval,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +190,41 @@ mod tests {
         assert_eq!(normalize_abs_coord(-0.5), -32768);
         assert_eq!(normalize_abs_coord(1.5), 32767);
         assert_eq!(normalize_abs_coord(f64::NAN), 0);
+    }
+
+    #[test]
+    fn parse_jiggler_state_from_ws_events() {
+        let active_msg = r#"{
+            "event_type": "hid",
+            "event": {
+                "enabled": true,
+                "online": true,
+                "jiggler": { "enabled": true, "active": true, "interval": 60 }
+            }
+        }"#;
+        assert_eq!(
+            parse_jiggler_state_from_ws(active_msg),
+            Some(JigglerState {
+                enabled: true,
+                active: true,
+                interval: Some(60),
+            })
+        );
+
+        let disabled_msg = r#"{
+            "event_type": "hid",
+            "event": { "jiggler": { "enabled": false, "active": false } }
+        }"#;
+        assert_eq!(
+            parse_jiggler_state_from_ws(disabled_msg),
+            Some(JigglerState {
+                enabled: false,
+                active: false,
+                interval: None,
+            })
+        );
+
+        let unrelated = r#"{"event_type": "streamer", "event": {"online": true}}"#;
+        assert_eq!(parse_jiggler_state_from_ws(unrelated), None);
     }
 }

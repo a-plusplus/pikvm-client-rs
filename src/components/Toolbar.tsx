@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { VideoMode } from "../lib/ipc";
+import type { JigglerState, VideoMode } from "../lib/ipc";
 import type { ResolvedShortcut } from "../lib/shortcuts";
 
 interface ToolbarProps {
@@ -8,7 +8,8 @@ interface ToolbarProps {
   collapsed: boolean;
   videoMode: VideoMode;
   captureEnabled: boolean;
-  jigglerEnabled: boolean;
+  jigglerState: JigglerState | null;
+  jigglerBusy: boolean;
   showSettings: boolean;
   builtinShortcuts: ResolvedShortcut[];
   customShortcuts: ResolvedShortcut[];
@@ -16,6 +17,7 @@ interface ToolbarProps {
   onConnectToggle: () => void;
   onVideoModeChange: (mode: VideoMode) => void;
   onToggleCapture: () => void;
+  onToggleJiggler: () => void;
   onPasteClipboard: () => void;
   onSendShortcut: (shortcut: ResolvedShortcut) => void;
   onToggleSettings: () => void;
@@ -27,7 +29,8 @@ export function Toolbar({
   collapsed,
   videoMode,
   captureEnabled,
-  jigglerEnabled,
+  jigglerState,
+  jigglerBusy,
   showSettings,
   builtinShortcuts,
   customShortcuts,
@@ -35,6 +38,7 @@ export function Toolbar({
   onConnectToggle,
   onVideoModeChange,
   onToggleCapture,
+  onToggleJiggler,
   onPasteClipboard,
   onSendShortcut,
   onToggleSettings,
@@ -103,10 +107,20 @@ export function Toolbar({
           <option value="webrtc">WebRTC (V3+)</option>
         </select>
 
-        {connected && jigglerEnabled && (
-          <span className="jiggler-pill" title="Mouse Jiggler active">
-            Jiggler
-          </span>
+        {connected && jigglerState?.enabled && (
+          <button
+            type="button"
+            className={`btn ${jigglerState.active ? "btn-active" : ""}`}
+            onClick={onToggleJiggler}
+            disabled={jigglerBusy}
+            title={
+              jigglerState.interval
+                ? `PiKVM Mouse Jiggler (${jigglerState.interval}s interval)`
+                : "Toggle PiKVM Mouse Jiggler"
+            }
+          >
+            {jigglerState.active ? "Jiggler: ON" : "Jiggler: OFF"}
+          </button>
         )}
       </div>
 

@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { AppConfig, VideoMode } from "../lib/ipc";
-
-const JIGGLER_INTERVALS = [30, 60, 120, 300] as const;
+import type { AppConfig, JigglerState, VideoMode } from "../lib/ipc";
 
 interface SettingsPanelProps {
   config: AppConfig;
@@ -9,10 +7,13 @@ interface SettingsPanelProps {
   connected: boolean;
   connecting: boolean;
   saving: boolean;
+  jigglerState: JigglerState | null;
+  jigglerBusy: boolean;
   autoFocusPassword?: boolean;
   onChangeConfig: (patch: Partial<AppConfig>) => void;
   onChangePassword: (value: string) => void;
   onConnectToggle: () => void;
+  onToggleJiggler: (active: boolean) => void;
   onSaveConfig: () => void;
   onManualPaste: (text: string) => Promise<void>;
 }
@@ -23,10 +24,13 @@ export function SettingsPanel({
   connected,
   connecting,
   saving,
+  jigglerState,
+  jigglerBusy,
   autoFocusPassword = false,
   onChangeConfig,
   onChangePassword,
   onConnectToggle,
+  onToggleJiggler,
   onSaveConfig,
   onManualPaste,
 }: SettingsPanelProps) {
@@ -176,37 +180,53 @@ export function SettingsPanel({
       </section>
 
       <section className="settings-section">
-        <h3>Mouse Jiggler</h3>
+        <h3>Mouse Jiggler (PiKVM)</h3>
 
-        <label className="checkbox-field">
-          <input
-            type="checkbox"
-            checked={config.jiggler_enabled}
-            onChange={(e) => onChangeConfig({ jiggler_enabled: e.target.checked })}
-          />
-          <span>Keep target awake when idle</span>
-        </label>
-
-        <label className="field">
-          <span>Interval</span>
-          <select
-            value={config.jiggler_interval_secs}
-            onChange={(e) =>
-              onChangeConfig({ jiggler_interval_secs: Number(e.target.value) })
-            }
-            disabled={!config.jiggler_enabled}
-          >
-            {JIGGLER_INTERVALS.map((sec) => (
-              <option key={sec} value={sec}>
-                {sec}s
-              </option>
-            ))}
-          </select>
-        </label>
+        {!connected ? (
+          <p className="hint" style={{ margin: 0 }}>
+            Connect to PiKVM to sync and toggle the built-in jiggler.
+          </p>
+        ) : jigglerState === null ? (
+          <p className="hint" style={{ margin: 0 }}>
+            Syncing jiggler state from PiKVM...
+          </p>
+        ) : !jigglerState.enabled ? (
+          <p className="hint" style={{ margin: 0 }}>
+            Disabled in PiKVM configuration.
+          </p>
+        ) : (
+          <>
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={jigglerState.active}
+                disabled={jigglerBusy}
+                onChange={(e) => onToggleJiggler(e.target.checked)}
+              />
+              <span>Active on PiKVM</span>
+            </label>
+            {jigglerState.interval !== null && (
+              <p className="hint" style={{ margin: 0 }}>
+                Interval: {jigglerState.interval}s (configured on PiKVM)
+              </p>
+            )}
+          </>
+        )}
       </section>
 
       <section className="settings-section">
-        <h3>Manual Paste</h3>
+        <h3>Paste</h3>
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={config.paste_ime_off}
+            onChange={(e) => onChangeConfig({ paste_ime_off: e.target.checked })}
+          />
+          <span>Turn IME OFF before paste (NonConvert / Lang2)</span>
+        </label>
+        <p className="hint" style={{ margin: 0, fontSize: "11px" }}>
+          Tip: On Windows MS-IME, bind &quot;無変換&quot; to &quot;IME-オフ&quot; in IME key settings.
+        </p>
         <textarea
           className="paste-textarea"
           rows={3}

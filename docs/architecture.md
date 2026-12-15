@@ -32,13 +32,13 @@ pikvm-client-rs/
 ## 3. HID 入力・UX 設計の要点
 
 - **絶対マウス座標マッピング**: `object-fit: contain` の余白（レターボックス／ピラーボックス）を除外した実映像矩形に対して `[0.0, 1.0]` を算出し、PiKVM 仕様の符号付き 16-bit 座標（`-32768..=32767`、`0.5 -> 0`）へ正規化して送信します。
+- **HID 低遅延送出**: WebSocket (`HidSession` / `JanusSession`) で `TCP_NODELAY`（`disable_nagle = true`）を有効化し、`MjpegProxy` ソケットにも `set_nodelay(true)` を適用しています。さらに `AppState` から HID 送信ハンドル（`HidSender`）を分離し、`feed` + バッチ `flush` で送信遅延とロック競合を最小化しています。
 - **キーリピート抑止**: USB HID では `state: true` を 1 回送ればターゲット OS 側で押下状態が維持されるため、フロントエンドでは `keydown` の `e.repeat === true` を無視します（Shift 長押し時の Windows 固定キー誤発動防止）。
 - **フォーカス喪失時の安全解放**: ウィンドウ `blur` / `visibilitychange`・キャプチャ解除・切断時に `release_all_keys` を送信し、修飾キーの押しっぱなしを防ぎます。
+- **PiKVM 本体 Jiggler 同期**: `/api/ws` の `hid` イベントに含まれる `jiggler` 状態（`enabled` / `active` / `interval`）をリアルタイム受信して UI に反映し、`POST /api/hid/set_params?jiggler=true|false` で PiKVM 本体のジグラーを直接制御します。
+- **ペースト時 IME OFF オプション**: `paste_ime_off = true`（オプトイン、デフォルト `false`）で打鍵前に `NonConvert` / `Lang2` を送出します。Windows 11 標準 MS-IME では `無変換` に既定で `IME-オフ` が割り当たっていないためオプトインとし、`Keys ▾` に `IME Toggle (半角/全角)` / `IME OFF (無変換)` / `IME OFF (英数)` を備えています。
 - **ウィンドウサイズ永続化**: 高 DPI 環境でのズレを防ぐため、物理ピクセルではなく論理サイズ（`LogicalSize`）を `config.toml` の `window_width` / `window_height` に保存・復元します。
 
 ## 4. 今後の改修ロードマップ
 
-1. **HTTPS 自己署名証明書の検証・改善**: `accept_invalid_certs = true` 環境での実機 `https://` 接続確認と必要に応じた補正。
-2. **PiKVM 本体 Jiggler API 連携**: クライアント独自ジグラーから PiKVM 本体 API（`POST /api/hid/set_params?jiggler=...` ＋ `/api/ws` の `hid_state` 同期）への切替。
-3. **ペースト時の IME ローマ字入力対策**: 自動打鍵前に冪等な IME OFF キー（`Lang2` 等）を送出するオプションの追加と、`Keys ▾` への IME 切替キー追加（PiKVM `/api/ws` の `Lang2` 受理可否を実機検証）。
-4. **PiKVM V3+ 実機での WebRTC 検証**: Janus シグナリングと `RTCPeerConnection` の実機疎通確認。
+1. **PiKVM V3+ 実機での WebRTC 検証**: Janus シグナリングと `RTCPeerConnection` の実機疎通確認。

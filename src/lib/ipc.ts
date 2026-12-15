@@ -24,6 +24,7 @@ export interface AppConfig {
   host_keymap: string;
   target_keymap: string;
   auto_capture_on_connect: boolean;
+  paste_ime_off: boolean;
   jiggler_enabled: boolean;
   jiggler_interval_secs: number;
   window_width?: number | null;
@@ -36,6 +37,12 @@ export interface ConnectResult {
   host: string;
 }
 
+export interface JigglerState {
+  enabled: boolean;
+  active: boolean;
+  interval: number | null;
+}
+
 export const DEFAULT_CONFIG: AppConfig = {
   host: "",
   username: "admin",
@@ -44,6 +51,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   host_keymap: "us",
   target_keymap: "jis",
   auto_capture_on_connect: true,
+  paste_ime_off: false,
   jiggler_enabled: false,
   jiggler_interval_secs: 60,
   shortcuts: [],
@@ -140,9 +148,29 @@ export async function sendShortcut(codes: string[]): Promise<void> {
   await invoke<void>("send_shortcut", { codes });
 }
 
-export async function pasteText(text: string, targetLayout: string): Promise<number> {
+export async function pasteText(
+  text: string,
+  targetLayout: string,
+  imeOff: boolean,
+): Promise<number> {
   if (!isTauriRuntime()) return text.length;
-  return invoke<number>("paste_text", { text, targetLayout });
+  return invoke<number>("paste_text", { text, targetLayout, imeOff });
+}
+
+export async function setJiggler(active: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("set_jiggler", { active });
+}
+
+export async function listenJigglerState(
+  handler: (state: JigglerState) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<JigglerState>("pikvm:jiggler_state", (event) => {
+    handler(event.payload);
+  });
 }
 
 export async function janusConnect(): Promise<void> {

@@ -17,8 +17,8 @@ PiKVM 向けの軽量デスクトップクライアント（Tauri v2 + React + T
 - **実用ユーティリティ**
   - **1段収納可能ツールバー & 右側 `⚙ Settings` パネル**
   - **クリップボード自動打鍵ペースト (`Paste`)** ＋ Settings 内 **Manual Paste**
-  - **マウスジグラー**: アイドル時に `30s / 60s / 120s / 300s` 間隔で微小な相対マウス移動を送出
-  - **ショートカット送信 (`Keys ▾`)**: `Ctrl+Alt+Del` / `Alt+Tab` / `Win` / `PrintScreen` に加え、`config.toml` の `[[shortcuts]]` で任意のキー組み合わせを追加可能
+  - **マウスジグラー**: PiKVM 本体 API（`/api/hid/set_params`・`/api/ws`）とリアルタイム状態同期し、ツールバー／Settings から ON/OFF 切替可能
+  - **ショートカット送信 (`Keys ▾`)**: `Ctrl+Alt+Del` / `Alt+Tab` / `Win` / `PrintScreen` / `IME Toggle (半角/全角)` / `IME OFF (無変換・英数)` に加え、`config.toml` の `[[shortcuts]]` で任意のキー組み合わせを追加可能
 - **セキュリティ配慮**
   - PiKVM のパスワードはセッション中のメモリにのみ保持し、`config.toml` には保存しません。
 
@@ -108,13 +108,14 @@ cargo clean
 ### 設定例
 
 ```toml
-host = "http://pikvm.local"
+host = "https://pikvm.local"
 username = "admin"
 accept_invalid_certs = true
 video_mode = "mjpeg"          # "mjpeg" | "webrtc"
 host_keymap = "us"            # "us" | "jis"
 target_keymap = "jis"         # "us" | "jis"
 auto_capture_on_connect = true
+paste_ime_off = false         # true でペースト前に NonConvert/Lang2 を送出
 jiggler_enabled = false
 jiggler_interval_secs = 60    # 30 | 60 | 120 | 300
 window_width = 1280           # 終了時に自動保存
@@ -131,9 +132,16 @@ modifiers = ["ctrl", "shift"]
 key = "Escape"
 ```
 
+## Tips
+
+### 日本語 IME が ON の Windows ターゲットへ URL 等をペーストする
+USB HID 自動打鍵は半角 ASCII のみを送出するため、ターゲット側 Windows の IME が ON（`あ`）のままだとローマ字入力になってしまいます。
+
+- **手動切替**: ツールバーの `Keys ▾` → **`IME Toggle (半角/全角)`** で IME を OFF にしてから `Paste` します。
+- **自動化（おすすめ）**: ターゲット側 Windows の **「設定 → 時刻と言語 → 言語と地域 → 日本語 → Microsoft IME → キーとタッチのカスタマイズ → キーの割り当て」** で **`無変換` キー = `IME-オフ`** を設定し、本アプリの Settings で **`Turn IME OFF before paste (NonConvert / Lang2)`**（`paste_ime_off = true`）を ON にすると、IME 状態を問わず自動で半角英数に切り替えてからペーストできます（macOS の `英数 (Lang2)` 環境でもそのまま動作します）。
+
 ## 今後の課題 (Roadmap)
 
-- 自己署名証明書環境での `https://` 接続の検証・改善
 - PiKVM V3+ 実機での WebRTC (H.264 / Janus) 動作検証
 
 ## ライセンス

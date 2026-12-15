@@ -7,14 +7,16 @@ import {
   DEFAULT_CONFIG,
   disconnectPiKvm,
   getAppInfo,
+  listenJigglerState,
   loadConfig,
   pasteText,
   releaseAllKeys,
   saveConfig,
-  sendMouseRelative,
   sendShortcut,
+  setJiggler,
   type AppConfig,
   type AppInfo,
+  type JigglerState,
   type VideoMode,
 } from "./lib/ipc";
 import {
@@ -47,10 +49,11 @@ export default function App() {
   const [webrtcStatus, setWebrtcStatus] = useState<WebRtcStatus>("idle");
   const [webrtcDetail, setWebrtcDetail] = useState<string | null>(null);
 
+  const [jigglerState, setJigglerState] = useState<JigglerState | null>(null);
+  const [jigglerBusy, setJigglerBusy] = useState(false);
+
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const lastActivityRef = useRef<number>(Date.now());
-  const jigglerDirRef = useRef<1 | -1>(1);
   const webrtcClientRef = useRef<JanusWebRtcClient | null>(null);
 
   const showToast = useCallback((text: string, kind: "info" | "error" = "info") => {
@@ -65,10 +68,10 @@ export default function App() {
   }, []);
 
   const markUserActivity = useCallback(() => {
-    lastActivityRef.current = Date.now();
+    // Reserved for future idle/activity telemetry
   }, []);
 
-  // Load app metadata and config.toml on startup
+  // Load app metadata, config.toml, and subscribe to PiKVM jiggler state updates on startup
   useEffect(() => {
     void getAppInfo().then(setAppInfo).catch(() => {});
     void loadConfig()
@@ -79,6 +82,25 @@ export default function App() {
       .catch(() => {
         setConfigLoaded(true);
       });
+
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void listenJigglerState((next) => {
+      if (!disposed) {
+        setJigglerState(next);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
   }, []);
 
   // Manage Janus WebRTC lifecycle when connected & mode === "webrtc"
@@ -134,24 +156,6 @@ export default function App() {
     };
   }, [connected]);
 
-  // Mouse jiggler idle timer
-  useEffect(() => {
-    if (!connected || !config.jiggler_enabled) return;
-
-    const intervalMs = Math.max(10, config.jiggler_interval_secs) * 1000;
-    const timer = window.setInterval(() => {
-      const idleMs = Date.now() - lastActivityRef.current;
-      if (idleMs < intervalMs) return;
-
-      const dx = jigglerDirRef.current;
-      jigglerDirRef.current = dx === 1 ? -1 : 1;
-      lastActivityRef.current = Date.now();
-      void sendMouseRelative(dx, 0).catch(() => {});
-    }, 5000);
-
-    return () => window.clearInterval(timer);
-  }, [connected, config.jiggler_enabled, config.jiggler_interval_secs]);
-
   const customShortcuts = useMemo(
     () => resolveCustomShortcuts(config.shortcuts),
     [config.shortcuts],
@@ -190,6 +194,7 @@ export default function App() {
         setConnected(false);
         setCaptureEnabled(false);
         setMjpegUrl(null);
+        setJigglerState(null);
         setWebrtcStream(null);
         setWebrtcStatus("idle");
         setWebrtcDetail(null);
@@ -206,6 +211,7 @@ export default function App() {
     }
 
     setConnecting(true);
+    setJigglerState(null);
     try {
       const res = await connectPiKvm({
         host,
@@ -217,7 +223,6 @@ export default function App() {
       setConnected(true);
       setCaptureEnabled(config.auto_capture_on_connect);
       setShowSettings(false);
-      lastActivityRef.current = Date.now();
       showToast(`Connected to ${res.host}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -241,6 +246,23 @@ export default function App() {
     setConfig((prev) => ({ ...prev, video_mode: mode }));
   }, []);
 
+  const handleSetJiggler = useCallback(
+    async (nextActive: boolean) => {
+      setJigglerBusy(true);
+      try {
+        await setJiggler(nextActive);
+        setJigglerState((prev) => (prev ? { ...prev, active: nextActive } : prev));
+        showToast(`PiKVM Jiggler: ${nextActive ? "ON" : "OFF"}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(`Failed to toggle Jiggler: ${msg}`, "error");
+      } finally {
+        setJigglerBusy(false);
+      }
+    },
+    [showToast],
+  );
+
   const handleSendShortcut = useCallback(
     async (shortcut: ResolvedShortcut) => {
       try {
@@ -259,14 +281,14 @@ export default function App() {
     async (text: string) => {
       try {
         markUserActivity();
-        const count = await pasteText(text, config.target_keymap);
+        const count = await pasteText(text, config.target_keymap, config.paste_ime_off);
         showToast(`Typed ${count} characters`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         showToast(`Paste failed: ${msg}`, "error");
       }
     },
-    [config.target_keymap, markUserActivity, showToast],
+    [config.target_keymap, config.paste_ime_off, markUserActivity, showToast],
   );
 
   const handlePasteClipboard = useCallback(async () => {
@@ -291,7 +313,8 @@ export default function App() {
         collapsed={toolbarCollapsed}
         videoMode={config.video_mode}
         captureEnabled={captureEnabled}
-        jigglerEnabled={config.jiggler_enabled}
+        jigglerState={jigglerState}
+        jigglerBusy={jigglerBusy}
         showSettings={showSettings}
         builtinShortcuts={BUILTIN_SHORTCUTS}
         customShortcuts={customShortcuts}
@@ -299,6 +322,7 @@ export default function App() {
         onConnectToggle={() => void handleConnectToggle()}
         onVideoModeChange={handleVideoModeChange}
         onToggleCapture={handleToggleCapture}
+        onToggleJiggler={() => void handleSetJiggler(!(jigglerState?.active ?? false))}
         onPasteClipboard={() => void handlePasteClipboard()}
         onSendShortcut={(sc) => void handleSendShortcut(sc)}
         onToggleSettings={() => setShowSettings((prev) => !prev)}
@@ -329,10 +353,13 @@ export default function App() {
             connected={connected}
             connecting={connecting}
             saving={saving}
+            jigglerState={jigglerState}
+            jigglerBusy={jigglerBusy}
             autoFocusPassword={configLoaded && Boolean(config.host.trim())}
             onChangeConfig={handleChangeConfig}
             onChangePassword={setPassword}
             onConnectToggle={() => void handleConnectToggle()}
+            onToggleJiggler={(nextActive) => void handleSetJiggler(nextActive)}
             onSaveConfig={() => void handleSaveConfig()}
             onManualPaste={handleManualPaste}
           />

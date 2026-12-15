@@ -1,12 +1,13 @@
 use pikvm_core::client::{
-    authenticate, build_http_client, ConnectionParams, HidSession, JanusSession, MjpegProxy,
-    PiKvmEndpoint,
+    authenticate, build_http_client, set_jiggler as pikvm_set_jiggler, ConnectionParams, HidSender,
+    HidSession, HttpClient, JanusSession, MjpegProxy, PiKvmEndpoint,
 };
 use pikvm_core::config::AppConfig;
 use pikvm_core::keymap::{resolve_keymap, KeyboardLayout, ShiftAction};
 use pikvm_core::protocol::hid::{HidEvent, MouseButton};
 use serde::Serialize;
 use std::collections::HashSet;
+use std::sync::{Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, State, WindowEvent};
 use tokio::sync::Mutex;
@@ -25,22 +26,40 @@ struct ConnectResult {
 
 struct ActiveConnection {
     endpoint: PiKvmEndpoint,
+    http: HttpClient,
     auth_token: String,
     accept_invalid_certs: bool,
     hid: HidSession,
     mjpeg_proxy: MjpegProxy,
     janus: Option<JanusSession>,
-    pressed_keys: HashSet<String>,
 }
 
 struct AppState {
     conn: Mutex<Option<ActiveConnection>>,
+    /// Lock-light HID dispatch handle decoupled from `conn` so key/mouse events
+    /// never wait on connection management or async Mutex contention.
+    hid_tx: StdRwLock<Option<HidSender>>,
+    pressed_keys: StdMutex<HashSet<String>>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self {
             conn: Mutex::new(None),
+            hid_tx: StdRwLock::new(None),
+            pressed_keys: StdMutex::new(HashSet::new()),
+        }
+    }
+}
+
+impl AppState {
+    fn hid_sender(&self) -> Option<HidSender> {
+        self.hid_tx.read().ok().and_then(|g| g.clone())
+    }
+
+    fn set_hid_sender(&self, sender: Option<HidSender>) {
+        if let Ok(mut guard) = self.hid_tx.write() {
+            *guard = sender;
         }
     }
 }
@@ -74,6 +93,7 @@ fn save_config(mut config: AppConfig) -> Result<(), String> {
 
 #[tauri::command]
 async fn connect_pikvm(
+    app: AppHandle,
     state: State<'_, AppState>,
     host: String,
     username: String,
@@ -82,6 +102,10 @@ async fn connect_pikvm(
 ) -> Result<ConnectResult, String> {
     // Clean up any existing session before establishing a new one
     {
+        state.set_hid_sender(None);
+        if let Ok(mut keys) = state.pressed_keys.lock() {
+            keys.clear();
+        }
         let mut guard = state.conn.lock().await;
         if let Some(prev) = guard.take() {
             if let Some(j) = prev.janus {
@@ -106,38 +130,49 @@ async fn connect_pikvm(
         .await
         .map_err(|e| format!("{e:#}"))?;
     tracing::info!("PiKVM authentication succeeded");
-    let hid = HidSession::connect(&endpoint, &auth_token, accept_invalid_certs)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let app_clone = app.clone();
+    let hid = HidSession::connect(&endpoint, &auth_token, accept_invalid_certs, move |jiggler| {
+        let _ = app_clone.emit("pikvm:jiggler_state", jiggler);
+    })
+    .await
+    .map_err(|e| format!("{e:#}"))?;
     tracing::info!("PiKVM HID WebSocket connected");
     let mjpeg_upstream = endpoint.mjpeg_url().map_err(|e| format!("{e:#}"))?;
-    let mjpeg_proxy = MjpegProxy::start(http, mjpeg_upstream, auth_token.clone())
+    let mjpeg_proxy = MjpegProxy::start(http.clone(), mjpeg_upstream, auth_token.clone())
         .await
         .map_err(|e| format!("{e:#}"))?;
 
     let mjpeg_url = mjpeg_proxy.stream_url().to_string();
+    let hid_sender = hid.sender();
 
     let mut guard = state.conn.lock().await;
     *guard = Some(ActiveConnection {
         endpoint,
+        http,
         auth_token,
         accept_invalid_certs,
         hid,
         mjpeg_proxy,
         janus: None,
-        pressed_keys: HashSet::new(),
     });
+    state.set_hid_sender(Some(hid_sender));
 
     Ok(ConnectResult { mjpeg_url, host })
 }
 
 #[tauri::command]
 async fn disconnect_pikvm(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(sender) = state.hid_sender() {
+        if let Ok(mut keys) = state.pressed_keys.lock() {
+            for key in keys.drain() {
+                let _ = sender.send(HidEvent::key(key, false));
+            }
+        }
+    }
+    state.set_hid_sender(None);
+
     let mut guard = state.conn.lock().await;
     if let Some(conn) = guard.take() {
-        for key in &conn.pressed_keys {
-            let _ = conn.hid.send(HidEvent::key(key.clone(), false));
-        }
         if let Some(j) = conn.janus {
             j.close();
         }
@@ -148,7 +183,7 @@ async fn disconnect_pikvm(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn send_key(
+fn send_key(
     state: State<'_, AppState>,
     host_code: String,
     pressed: bool,
@@ -157,8 +192,7 @@ async fn send_key(
     host_layout: String,
     target_layout: String,
 ) -> Result<(), String> {
-    let mut guard = state.conn.lock().await;
-    let Some(conn) = guard.as_mut() else {
+    let Some(hid) = state.hid_sender() else {
         return Ok(());
     };
 
@@ -172,14 +206,15 @@ async fn send_key(
             let km = resolve_keymap(host_l, target_l);
             km.map_key(&host_code, host_shift).code
         };
-        if pressed {
-            conn.pressed_keys.insert(mapped_code.clone());
-        } else {
-            conn.pressed_keys.remove(&mapped_code);
-            conn.pressed_keys.remove(&host_code);
+        if let Ok(mut keys) = state.pressed_keys.lock() {
+            if pressed {
+                keys.insert(mapped_code.clone());
+            } else {
+                keys.remove(&mapped_code);
+                keys.remove(&host_code);
+            }
         }
-        conn.hid
-            .send(HidEvent::key(mapped_code, pressed))
+        hid.send(HidEvent::key(mapped_code, pressed))
             .map_err(|e| format!("{e:#}"))?;
         return Ok(());
     }
@@ -190,33 +225,32 @@ async fn send_key(
     // Temporarily adjust Shift when US<->JIS translation requires ForceShift / SuppressShift
     match mapping.shift_action {
         ShiftAction::ForceShift if !host_shift => {
-            conn.hid
-                .send(HidEvent::key("ShiftLeft", true))
+            hid.send(HidEvent::key("ShiftLeft", true))
                 .map_err(|e| format!("{e:#}"))?;
-            conn.pressed_keys.insert(mapping.code.clone());
-            conn.hid
-                .send(HidEvent::key(mapping.code.clone(), true))
+            if let Ok(mut keys) = state.pressed_keys.lock() {
+                keys.insert(mapping.code.clone());
+            }
+            hid.send(HidEvent::key(mapping.code.clone(), true))
                 .map_err(|e| format!("{e:#}"))?;
-            conn.hid
-                .send(HidEvent::key("ShiftLeft", false))
+            hid.send(HidEvent::key("ShiftLeft", false))
                 .map_err(|e| format!("{e:#}"))?;
         }
         ShiftAction::SuppressShift if host_shift => {
-            conn.hid
-                .send(HidEvent::key("ShiftLeft", false))
+            hid.send(HidEvent::key("ShiftLeft", false))
                 .map_err(|e| format!("{e:#}"))?;
-            conn.hid
-                .send(HidEvent::key("ShiftRight", false))
+            hid.send(HidEvent::key("ShiftRight", false))
                 .map_err(|e| format!("{e:#}"))?;
-            conn.pressed_keys.insert(mapping.code.clone());
-            conn.hid
-                .send(HidEvent::key(mapping.code.clone(), true))
+            if let Ok(mut keys) = state.pressed_keys.lock() {
+                keys.insert(mapping.code.clone());
+            }
+            hid.send(HidEvent::key(mapping.code.clone(), true))
                 .map_err(|e| format!("{e:#}"))?;
         }
         _ => {
-            conn.pressed_keys.insert(mapping.code.clone());
-            conn.hid
-                .send(HidEvent::key(mapping.code, true))
+            if let Ok(mut keys) = state.pressed_keys.lock() {
+                keys.insert(mapping.code.clone());
+            }
+            hid.send(HidEvent::key(mapping.code, true))
                 .map_err(|e| format!("{e:#}"))?;
         }
     }
@@ -225,14 +259,17 @@ async fn send_key(
 }
 
 #[tauri::command]
-async fn release_all_keys(state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.conn.lock().await;
-    let Some(conn) = guard.as_mut() else {
+fn release_all_keys(state: State<'_, AppState>) -> Result<(), String> {
+    let Some(hid) = state.hid_sender() else {
         return Ok(());
     };
-    let keys: Vec<String> = conn.pressed_keys.drain().collect();
+    let keys: Vec<String> = state
+        .pressed_keys
+        .lock()
+        .map(|mut g| g.drain().collect())
+        .unwrap_or_default();
     for code in keys {
-        let _ = conn.hid.send(HidEvent::key(code, false));
+        let _ = hid.send(HidEvent::key(code, false));
     }
     for m in [
         "ShiftLeft",
@@ -244,66 +281,46 @@ async fn release_all_keys(state: State<'_, AppState>) -> Result<(), String> {
         "MetaLeft",
         "MetaRight",
     ] {
-        let _ = conn.hid.send(HidEvent::key(m, false));
+        let _ = hid.send(HidEvent::key(m, false));
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn send_mouse_move(
-    state: State<'_, AppState>,
-    norm_x: f64,
-    norm_y: f64,
-) -> Result<(), String> {
-    let guard = state.conn.lock().await;
-    if let Some(conn) = guard.as_ref() {
-        conn.hid
-            .send(HidEvent::mouse_move_normalized(norm_x, norm_y))
+fn send_mouse_move(state: State<'_, AppState>, norm_x: f64, norm_y: f64) -> Result<(), String> {
+    if let Some(hid) = state.hid_sender() {
+        hid.send(HidEvent::mouse_move_normalized(norm_x, norm_y))
             .map_err(|e| format!("{e:#}"))?;
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn send_mouse_relative(
-    state: State<'_, AppState>,
-    dx: i8,
-    dy: i8,
-) -> Result<(), String> {
-    let guard = state.conn.lock().await;
-    if let Some(conn) = guard.as_ref() {
-        conn.hid
-            .send(HidEvent::mouse_relative(dx, dy))
+fn send_mouse_relative(state: State<'_, AppState>, dx: i8, dy: i8) -> Result<(), String> {
+    if let Some(hid) = state.hid_sender() {
+        hid.send(HidEvent::mouse_relative(dx, dy))
             .map_err(|e| format!("{e:#}"))?;
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn send_mouse_button(
+fn send_mouse_button(
     state: State<'_, AppState>,
     button: MouseButton,
     pressed: bool,
 ) -> Result<(), String> {
-    let guard = state.conn.lock().await;
-    if let Some(conn) = guard.as_ref() {
-        conn.hid
-            .send(HidEvent::mouse_button(button, pressed))
+    if let Some(hid) = state.hid_sender() {
+        hid.send(HidEvent::mouse_button(button, pressed))
             .map_err(|e| format!("{e:#}"))?;
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn send_mouse_wheel(
-    state: State<'_, AppState>,
-    dx: i32,
-    dy: i32,
-) -> Result<(), String> {
-    let guard = state.conn.lock().await;
-    if let Some(conn) = guard.as_ref() {
-        conn.hid
-            .send(HidEvent::mouse_wheel(dx, dy))
+fn send_mouse_wheel(state: State<'_, AppState>, dx: i32, dy: i32) -> Result<(), String> {
+    if let Some(hid) = state.hid_sender() {
+        hid.send(HidEvent::mouse_wheel(dx, dy))
             .map_err(|e| format!("{e:#}"))?;
     }
     Ok(())
@@ -314,25 +331,16 @@ async fn send_shortcut(state: State<'_, AppState>, codes: Vec<String>) -> Result
     if codes.is_empty() {
         return Ok(());
     }
-    {
-        let guard = state.conn.lock().await;
-        let Some(conn) = guard.as_ref() else {
-            return Err("Not connected to PiKVM".to_string());
-        };
-        for code in &codes {
-            conn.hid
-                .send(HidEvent::key(code.clone(), true))
-                .map_err(|e| format!("{e:#}"))?;
-        }
+    let Some(hid) = state.hid_sender() else {
+        return Err("Not connected to PiKVM".to_string());
+    };
+    for code in &codes {
+        hid.send(HidEvent::key(code.clone(), true))
+            .map_err(|e| format!("{e:#}"))?;
     }
     tokio::time::sleep(Duration::from_millis(60)).await;
-    {
-        let guard = state.conn.lock().await;
-        if let Some(conn) = guard.as_ref() {
-            for code in codes.iter().rev() {
-                let _ = conn.hid.send(HidEvent::key(code.clone(), false));
-            }
-        }
+    for code in codes.iter().rev() {
+        let _ = hid.send(HidEvent::key(code.clone(), false));
     }
     Ok(())
 }
@@ -342,41 +350,70 @@ async fn paste_text(
     state: State<'_, AppState>,
     text: String,
     target_layout: String,
+    ime_off: Option<bool>,
 ) -> Result<usize, String> {
     let target_l = KeyboardLayout::from_str_lossy(&target_layout, KeyboardLayout::Jis);
     let km = resolve_keymap(target_l, target_l);
     let strokes: Vec<_> = text.chars().filter_map(|c| km.char_to_stroke(c)).collect();
     let count = strokes.len();
 
+    if count == 0 {
+        return Ok(0);
+    }
+
+    // Send idempotent IME OFF keys (NonConvert for Windows JIS MS-IME, Lang2 for macOS)
+    // before typing ASCII text so Japanese IME does not convert URLs/commands into romaji.
+    if ime_off.unwrap_or(false) {
+        let Some(hid) = state.hid_sender() else {
+            return Err("Not connected to PiKVM".to_string());
+        };
+        for ime_off_key in ["NonConvert", "Lang2"] {
+            hid.send(HidEvent::key(ime_off_key, true))
+                .map_err(|e| format!("{e:#}"))?;
+            tokio::time::sleep(Duration::from_millis(12)).await;
+            let _ = hid.send(HidEvent::key(ime_off_key, false));
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
     for stroke in strokes {
-        {
-            let guard = state.conn.lock().await;
-            let Some(conn) = guard.as_ref() else {
-                return Err("Disconnected during paste".to_string());
-            };
-            if stroke.shift {
-                conn.hid
-                    .send(HidEvent::key("ShiftLeft", true))
-                    .map_err(|e| format!("{e:#}"))?;
-            }
-            conn.hid
-                .send(HidEvent::key(stroke.code, true))
+        let Some(hid) = state.hid_sender() else {
+            return Err("Disconnected during paste".to_string());
+        };
+        if stroke.shift {
+            hid.send(HidEvent::key("ShiftLeft", true))
                 .map_err(|e| format!("{e:#}"))?;
         }
+        hid.send(HidEvent::key(stroke.code, true))
+            .map_err(|e| format!("{e:#}"))?;
         tokio::time::sleep(Duration::from_millis(12)).await;
-        {
-            let guard = state.conn.lock().await;
-            if let Some(conn) = guard.as_ref() {
-                let _ = conn.hid.send(HidEvent::key(stroke.code, false));
-                if stroke.shift {
-                    let _ = conn.hid.send(HidEvent::key("ShiftLeft", false));
-                }
-            }
+        let _ = hid.send(HidEvent::key(stroke.code, false));
+        if stroke.shift {
+            let _ = hid.send(HidEvent::key("ShiftLeft", false));
         }
         tokio::time::sleep(Duration::from_millis(12)).await;
     }
 
     Ok(count)
+}
+
+#[tauri::command]
+async fn set_jiggler(state: State<'_, AppState>, active: bool) -> Result<(), String> {
+    let (http, endpoint, auth_token) = {
+        let guard = state.conn.lock().await;
+        let Some(conn) = guard.as_ref() else {
+            return Err("Not connected to PiKVM".to_string());
+        };
+        (
+            conn.http.clone(),
+            conn.endpoint.clone(),
+            conn.auth_token.clone(),
+        )
+    };
+    pikvm_set_jiggler(&http, &endpoint, &auth_token, active)
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -493,6 +530,7 @@ pub fn run() {
             send_mouse_wheel,
             send_shortcut,
             paste_text,
+            set_jiggler,
             janus_connect,
             janus_send,
             janus_disconnect,

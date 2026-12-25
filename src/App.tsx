@@ -42,7 +42,7 @@ export default function App() {
   const [mjpegUrl, setMjpegUrl] = useState<string | null>(null);
   const [captureEnabled, setCaptureEnabled] = useState(false);
   const [showSettings, setShowSettings] = useState(true);
-  const [configLoaded, setConfigLoaded] = useState(false);
+  const [shouldAutoFocusPassword, setShouldAutoFocusPassword] = useState(false);
   const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
 
   const [webrtcStream, setWebrtcStream] = useState<MediaStream | null>(null);
@@ -77,11 +77,11 @@ export default function App() {
     void loadConfig()
       .then((loaded) => {
         setConfig(loaded);
-        setConfigLoaded(true);
+        if (loaded.host.trim()) {
+          setShouldAutoFocusPassword(true);
+        }
       })
-      .catch(() => {
-        setConfigLoaded(true);
-      });
+      .catch(() => {});
 
     let unlisten: (() => void) | null = null;
     let disposed = false;
@@ -355,7 +355,7 @@ export default function App() {
             saving={saving}
             jigglerState={jigglerState}
             jigglerBusy={jigglerBusy}
-            autoFocusPassword={configLoaded && Boolean(config.host.trim())}
+            autoFocusPassword={shouldAutoFocusPassword}
             onChangeConfig={handleChangeConfig}
             onChangePassword={setPassword}
             onConnectToggle={() => void handleConnectToggle()}

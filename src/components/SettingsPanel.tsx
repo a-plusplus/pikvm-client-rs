@@ -37,9 +37,11 @@ export function SettingsPanel({
   const [manualText, setManualText] = useState("");
   const [pasting, setPasting] = useState(false);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  const hasAutoFocusedRef = useRef(false);
 
   useEffect(() => {
-    if (autoFocusPassword && !connected && !connecting) {
+    if (autoFocusPassword && !hasAutoFocusedRef.current && !connected && !connecting) {
+      hasAutoFocusedRef.current = true;
       passwordInputRef.current?.focus();
     }
   }, [autoFocusPassword, connected, connecting]);

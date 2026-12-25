@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "pikvm-client-rs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "pikvm-core",
  "serde",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "pikvm-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "futures-util",
